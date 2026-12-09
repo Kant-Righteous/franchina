@@ -1,137 +1,95 @@
 #!/usr/bin/env python3
-"""
-从欧洲中央银行(ECB)获取历史汇率数据
-用于初始化 history.json，每次获取2015至今的完整数据
+"""下载并校验欧洲中央银行自 2015 年起的历史汇率。"""
 
-Usage:
-    python fetch_history.py
-"""
-
-import urllib.request
+import argparse
+import csv
+import io
 import json
-import os
 import math
-from datetime import datetime
+import os
+import tempfile
+import urllib.request
+import zipfile
+from datetime import date, timedelta
+from pathlib import Path
 
-# ECB API 配置
-ECB_API_BASE = "https://data-api.ecb.europa.eu/service/data/EXR"
-PAIRS = {
-    "EUR_USD": "D.USD.EUR.SP00.A",
-    "EUR_CNY": "D.CNY.EUR.SP00.A"
-}
-
-# 文件路径
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-HISTORY_FILE = os.path.join(SCRIPT_DIR, "history.json")
+ECB_ARCHIVE = "https://www.ecb.europa.eu/stats/eurofxref/eurofxref-hist.zip"
+HISTORY_FILE = Path(__file__).with_name("history.json")
+START_DATE = date(2015, 1, 1)
+MAX_GAP = timedelta(days=7)
 
 
-def fetch_ecb_data(pair_code: str, start_date: str, end_date: str) -> list:
-    """从ECB获取指定货币对的历史数据"""
-    url = f"{ECB_API_BASE}/{pair_code}?startPeriod={start_date}&endPeriod={end_date}&format=jsondata"
-    print(f"Fetching {pair_code} from {start_date} to {end_date}...")
-    
+def validate_series(series, pair, today):
+    previous = START_DATE
+    for item in series:
+        day = date.fromisoformat(item["date"])
+        rate = item["rate"]
+        if not math.isfinite(rate) or rate <= 0:
+            raise ValueError(f"{pair}: invalid rate on {day}")
+        if day <= previous or day > today or day - previous > MAX_GAP:
+            raise ValueError(f"{pair}: invalid history interval {previous} to {day}")
+        previous = day
+    if not series or today - previous > MAX_GAP:
+        raise ValueError(f"{pair}: missing recent history through {today}")
+    if len(series) < (today - START_DATE).days * 0.6:
+        raise ValueError(f"{pair}: too few daily observations ({len(series)})")
+
+
+def fetch_history(today):
+    with urllib.request.urlopen(ECB_ARCHIVE, timeout=60) as response:
+        archive = io.BytesIO(response.read())
+    with zipfile.ZipFile(archive) as zipped, zipped.open("eurofxref-hist.csv") as data:
+        rows = sorted(
+            (row for row in csv.DictReader(io.TextIOWrapper(data, encoding="utf-8-sig"))
+             if row["Date"] >= START_DATE.isoformat()),
+            key=lambda row: row["Date"],
+        )
+
+    history = {"EUR_CNY": [], "EUR_USD": [], "USD_CNY": []}
+    for row in rows:
+        day = row["Date"]
+        cny = float(row["CNY"])
+        usd = float(row["USD"])
+        history["EUR_CNY"].append({"date": day, "rate": cny})
+        history["EUR_USD"].append({"date": day, "rate": usd})
+        history["USD_CNY"].append({"date": day, "rate": cny / usd})
+
+    for pair, series in history.items():
+        validate_series(series, pair, today)
+    history["lastUpdate"] = today.isoformat()
+    return history
+
+
+def refresh_history(if_needed=False):
+    today = date.today()
+    if if_needed:
+        try:
+            existing = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
+            for pair in ("EUR_CNY", "EUR_USD"):
+                validate_series(existing[pair], pair, today)
+            latest = min(date.fromisoformat(existing[pair][-1]["date"])
+                         for pair in ("EUR_CNY", "EUR_USD"))
+            if existing.get("lastUpdate") == today.isoformat() or (today - latest).days <= 1:
+                return
+        except (FileNotFoundError, ValueError, KeyError, TypeError) as error:
+            print(f"Rebuilding history: {error}")
+
+    history = fetch_history(today)
+    output = tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=HISTORY_FILE.parent, delete=False
+    )
+    temporary = Path(output.name)
     try:
-        req = urllib.request.Request(url, headers={'Accept': 'application/json'})
-        with urllib.request.urlopen(req, timeout=60) as response:
-            data = json.loads(response.read().decode())
-            
-            # 解析ECB响应格式
-            observations = data['dataSets'][0]['series']['0:0:0:0:0']['observations']
-            time_periods = data['structure']['dimensions']['observation'][0]['values']
-            
-            result = []
-            for idx, period in enumerate(time_periods):
-                date = period['id']
-                rate = observations.get(str(idx), [None])[0]
-                if rate is not None:
-                    result.append({"date": date, "rate": rate})
-            
-            print(f"  Retrieved {len(result)} records")
-            return result
-            
-    except Exception as e:
-        print(f"Error fetching {pair_code}: {e}")
-        return []
-
-
-def load_existing_history() -> dict:
-    """加载现有历史数据"""
-    if os.path.exists(HISTORY_FILE):
-        with open(HISTORY_FILE, 'r', encoding='utf-8') as f:
-            return json.load(f)
-    return {"lastUpdate": "", "EUR_CNY": [], "EUR_USD": [], "USD_CNY": []}
-
-
-def save_history(data: dict):
-    """保存历史数据"""
-    data['lastUpdate'] = datetime.now().strftime('%Y-%m-%d')
-    with open(HISTORY_FILE, 'w', encoding='utf-8') as f:
-        json.dump(data, f, ensure_ascii=False)
-    print(f"Saved to {HISTORY_FILE}")
-
-
-def merge_data(existing: list, new_data: list) -> list:
-    """合并现有数据和新数据，去重"""
-    existing_dates = {item['date'] for item in existing}
-    merged = existing.copy()
-    
-    added = 0
-    for item in new_data:
-        if item['date'] not in existing_dates:
-            merged.append(item)
-            added += 1
-    
-    # 按日期排序
-    merged.sort(key=lambda x: x['date'])
-    print(f"  Added {added} new records")
-    return merged
-
-
-def build_usd_cny(history: dict):
-    eur_cny = history.get("EUR_CNY", [])
-    eur_usd = history.get("EUR_USD", [])
-    if not eur_cny or not eur_usd:
-        history["USD_CNY"] = []
-        return
-
-    usd_map = {item.get("date"): item.get("rate") for item in eur_usd}
-    usd_cny = []
-
-    for item in eur_cny:
-        date = item.get("date")
-        rate = item.get("rate")
-        usd_rate = usd_map.get(date)
-        if date is None or rate is None or usd_rate in (None, 0):
-            continue
-        usd_value = rate / usd_rate
-        if math.isfinite(usd_value):
-            usd_cny.append({"date": date, "rate": usd_value})
-
-    history["USD_CNY"] = usd_cny
-
-
-def main():
-    today = datetime.now().strftime('%Y-%m-%d')
-    start_date = "2015-01-01"
-    print("=== Fetching all history since 2015 ===")
-    history = {"lastUpdate": "", "EUR_CNY": [], "EUR_USD": [], "USD_CNY": {}}
-    
-    # 获取每个货币对的数据
-    for pair_name, pair_code in PAIRS.items():
-        new_data = fetch_ecb_data(pair_code, start_date, today)
-        if new_data:
-            history[pair_name] = merge_data(history.get(pair_name, []), new_data)
-    
-    build_usd_cny(history)
-    save_history(history)
-    
-    # 输出统计
-    print("\n=== Summary ===")
-    print(f"EUR_CNY: {len(history.get('EUR_CNY', []))} records")
-    print(f"EUR_USD: {len(history.get('EUR_USD', []))} records")
-    print(f"USD_CNY: {len(history.get('USD_CNY', []))} records")
-    print(f"Last Update: {history['lastUpdate']}")
+        with output:
+            json.dump(history, output, allow_nan=False)
+        temporary.chmod(0o644)
+        os.replace(temporary, HISTORY_FILE)
+    finally:
+        temporary.unlink(missing_ok=True)
+    print(f"Saved {len(history['EUR_CNY'])} trading days to {HISTORY_FILE}")
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--if-needed", action="store_true")
+    refresh_history(parser.parse_args().if_needed)
