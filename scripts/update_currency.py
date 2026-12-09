@@ -35,71 +35,16 @@ def save_rates(data):
     print(f"Rates saved to {OUTPUT_FILE}")
 
 
-def load_history():
-    history = {"lastUpdate": "", "EUR_CNY": [], "EUR_USD": []}
-    if os.path.exists(HISTORY_FILE):
-        try:
-            with open(HISTORY_FILE, 'r', encoding='utf-8') as f:
-                history = json.load(f)
-        except Exception as e:
-            print(f"Warning: Could not read history file: {e}")
-    return history
-
-
-def parse_history_date(value):
-    try:
-        return datetime.strptime(value, '%Y-%m-%d').date()
-    except Exception:
-        return None
-
-
-def get_latest_history_date(history):
-    latest = None
-    for pair_name in ("EUR_CNY", "EUR_USD"):
-        for item in history.get(pair_name, []):
-            date_value = parse_history_date(item.get('date'))
-            if date_value and (latest is None or date_value > latest):
-                latest = date_value
-    return latest
-
-
-def run_backfill_if_gap(history, today):
-    latest = get_latest_history_date(history)
-    if not latest:
-        return
-    gap_days = (today - latest).days
-    if gap_days <= 1:
-        return
-
-    script_path = os.path.join(OUTPUT_DIR, 'fetch_history.py')
-    if not os.path.exists(script_path):
-        print(f"Warning: Backfill skipped; missing {script_path}")
-        return
-
-    if gap_days > 30:
-        args = [sys.executable, script_path]
-        mode = 'full'
-    else:
-        args = [sys.executable, script_path, '--update']
-        mode = 'last-30-days'
-
-    print(f"Backfill history ({mode}) due to {gap_days} day gap...")
-    try:
-        subprocess.run(args, check=True)
-    except Exception as e:
-        print(f"Warning: Backfill failed: {e}")
-
-
 def update_history(rates_data):
     """将当天汇率追加到历史数据文件"""
     today = datetime.now().date()
     today_str = today.strftime('%Y-%m-%d')
     
-    # 加载现有历史数据
-    history = load_history()
-    run_backfill_if_gap(history, today)
-    history = load_history()
-    
+    script_path = os.path.join(OUTPUT_DIR, "fetch_history.py")
+    subprocess.run([sys.executable, script_path, "--if-needed"], check=True)
+    with open(HISTORY_FILE, encoding="utf-8") as source:
+        history = json.load(source)
+
     rates = rates_data.get('rates', {})
     
     # 检查今天是否已有数据
@@ -129,8 +74,8 @@ def update_history(rates_data):
 def main():
     data = fetch_rates()
     if data and data.get('result') == 'success':
-        save_rates(data)
         update_history(data)
+        save_rates(data)
     else:
         print("Failed to update rates.")
         exit(1)
